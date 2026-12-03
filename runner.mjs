@@ -40,12 +40,14 @@ function run(cmd, args, { env = process.env, cwd = os.tmpdir(), ms = 60000, inpu
     let out = '';
     let killed = false;
     const child = spawn(cmd, args, { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
     const add = (d) => { if (out.length < 200000) out += d; };
-    child.stdout.on('data', add);
+    const addOut = (d) => { if (stdout.length < 200000) stdout += d; add(d); };
+    child.stdout.on('data', addOut);
     child.stderr.on('data', add);
     child.on('error', (e) => { out += e.message; });
     const timer = setTimeout(() => { killed = true; try { child.kill('SIGKILL'); } catch (e) { /* gone */ } }, ms);
-    child.on('close', (code) => { clearTimeout(timer); resolve({ code: typeof code === 'number' ? code : 1, killed, ms: Date.now() - t0, out }); });
+    child.on('close', (code) => { clearTimeout(timer); resolve({ code: typeof code === 'number' ? code : 1, killed, ms: Date.now() - t0, out, stdout }); });
     child.stdin.on('error', () => {});
     if (input != null) child.stdin.end(input); else child.stdin.end();
   });
@@ -141,7 +143,8 @@ async function ensureGlobalCli(version) {
   log(`npm install -g perchai-cli@${version}`);
   // npm through node itself: Windows won't start npm.cmd without a shell, and no shell means no quoting trouble.
   const install = await run(process.execPath, [npmCli(), 'install', '-g', `perchai-cli@${version}`, '--no-audit', '--no-fund', '--loglevel=error'], { ms: 300000 });
-  const root = (await run(process.execPath, [npmCli(), 'root', '-g'], { ms: 30000 })).out.trim().split('\n').pop().trim();
+  // npm's warnings go to stderr; the root path is stdout's last line only.
+  const root = (await run(process.execPath, [npmCli(), 'root', '-g'], { ms: 30000 })).stdout.trim().split('\n').pop().trim();
   const bin = path.join(root, 'perchai-cli', 'bin', 'perch');
   Object.assign(globalCli, { version, install, bin: install.code === 0 && fs.existsSync(bin) ? bin : null, root });
   return globalCli;
@@ -516,36 +519,54 @@ const SNAPSHOT_JS = `(() => {
 })()`;
 const VK = { Enter: 13, Escape: 27, Tab: 9, Backspace: 8, Delete: 46, Space: 32, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, PageUp: 33, PageDown: 34, Home: 36, End: 35 };
 
-function cdpConnect(url) {
+function cdpConnect(url, { commandMs = 30000 } = {}) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url);
     let seq = 0;
+    let opened = false;
     const pending = new Map();
     const listeners = [];
-    ws.onopen = () => resolve({
-      send: (method, params = {}) => new Promise((res, rej) => { const id = ++seq; pending.set(id, { res, rej }); ws.send(JSON.stringify({ id, method, params })); }),
-      on: (fn) => listeners.push(fn),
-      close: () => { try { ws.close(); } catch (e) { /* closed */ } }
-    });
-    ws.onerror = () => reject(new Error('DevTools connection failed'));
+    // The app dying must not hang the session: every pending command is rejected at once.
+    const drop = (why) => { for (const [id, p] of pending) { clearTimeout(p.timer); p.rej(new Error(why)); pending.delete(id); } };
+    ws.onopen = () => {
+      opened = true;
+      resolve({
+        send: (method, params = {}) => new Promise((res, rej) => {
+          if (ws.readyState !== 1) { rej(new Error('the DevTools socket is not open')); return; }
+          const id = ++seq;
+          const timer = setTimeout(() => { if (pending.delete(id)) rej(new Error(`${method}: no answer in ${Math.round(commandMs / 1000)} s`)); }, commandMs);
+          timer.unref?.();
+          pending.set(id, { res, rej, timer });
+          try { ws.send(JSON.stringify({ id, method, params })); } catch (e) { clearTimeout(timer); pending.delete(id); rej(e); }
+        }),
+        on: (fn) => listeners.push(fn),
+        close: () => { try { ws.close(); } catch (e) { /* closed */ } drop('the DevTools socket closed'); }
+      });
+    };
+    ws.onerror = () => { if (!opened) reject(new Error('DevTools connection failed')); else drop('the DevTools socket errored'); };
+    ws.onclose = () => drop('the DevTools socket closed');
     ws.onmessage = (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
-      if (msg.id && pending.has(msg.id)) { const p = pending.get(msg.id); pending.delete(msg.id); if (msg.error) p.rej(new Error(msg.error.message)); else p.res(msg.result); } else if (msg.method) for (const fn of listeners) fn(msg);
+      if (msg.id && pending.has(msg.id)) { const p = pending.get(msg.id); pending.delete(msg.id); clearTimeout(p.timer); if (msg.error) p.rej(new Error(msg.error.message)); else p.res(msg.result); } else if (msg.method) for (const fn of listeners) fn(msg);
     };
   });
 }
 
 async function pressKey(cdp, combo) {
-  const parts = String(combo).split('+').map(x => x.trim()).filter(Boolean);
-  const name = parts.pop();
+  // The key can be '+' itself ('+' or 'shift++'): a trailing '+' is the key, what came before it the modifiers.
+  const raw = String(combo);
+  const parts = raw.endsWith('+')
+    ? [...raw.slice(0, -1).split('+').map(x => x.trim()).filter(Boolean), '+']
+    : raw.split('+').map(x => x.trim()).filter(Boolean);
+  const name = parts.pop() || '';
   const mods = { Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Cmd: 4, Shift: 8 };
   const modifiers = parts.reduce((m, p) => m | (mods[p] || 0), 0);
   const single = name.length === 1;
-  const vk = VK[name] || (single ? name.toUpperCase().charCodeAt(0) : 0);
+  const vk = VK[name] || (name === '+' ? 187 : single ? name.toUpperCase().charCodeAt(0) : 0);
   if (!vk) throw new Error(`unknown key ${name}`);
   const key = name === 'Space' ? ' ' : name;
-  const code = single ? (/[a-z]/i.test(name) ? `Key${name.toUpperCase()}` : `Digit${name}`) : name;
+  const code = single ? (/[a-z]/i.test(name) ? `Key${name.toUpperCase()}` : /[0-9]/.test(name) ? `Digit${name}` : name === '+' ? 'Equal' : name) : name;
   const text = single && !modifiers ? name : name === 'Enter' ? '\r' : name === 'Space' ? ' ' : undefined;
   await cdp.send('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, modifiers, ...(text ? { text } : {}) });
   await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, modifiers });
@@ -579,6 +600,12 @@ async function mailGet(branch, name) {
   const r = await fetch(`https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}/contents/${name}?ref=${branch}&t=${Date.now()}`, { headers: ghHead(true), signal: AbortSignal.timeout(30000) }).catch(() => null);
   if (!r || r.status === 404 || !r.ok) return null;
   try { return JSON.parse(await r.text()); } catch (e) { return null; }
+}
+
+// The bot ends a session by deleting its branch: a 404 there means stop waiting, not keep polling.
+async function branchGone(branch) {
+  const r = await fetch(`https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}/branches/${branch}`, { headers: ghHead(false), signal: AbortSignal.timeout(30000) }).catch(() => null);
+  return Boolean(r && r.status === 404);
 }
 
 async function appSession(spec, id) {
@@ -628,10 +655,15 @@ async function appSession(spec, id) {
     let steps = 0;
     for (let n = 1; n <= 40; n++) {
       let cmd = null;
+      let nulls = 0;
       for (let w = 0; w < 160 && !cmd; w++) { // up to 4 minutes for the bot's next move
         const msg = await mailGet(branch, `cmd-${n}.json`);
         if (msg) { try { cmd = unboxed(key, msg); } catch (e) { throw new Error('a command that is not from the bot'); } }
-        else await sleep(1500);
+        else {
+          // The bot ended the session (its branch is deleted there): stop at once instead of polling on.
+          if (++nulls % 5 === 0 && await branchGone(branch)) { log('the session branch is gone: the bot ended it'); return { ok: true, steps, version: res.version || '', ended: true }; }
+          await sleep(1500);
+        }
       }
       if (!cmd || cmd.action === 'end') break;
       steps += 1;
