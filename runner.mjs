@@ -30,6 +30,10 @@ const firstLine = (s) => String(s || '').split('\n').map(l => l.trim()).find(l =
 const CRASH = /\b(TypeError|ReferenceError|SyntaxError|RangeError|Cannot find module|ERR_[A-Z_]+|Unhandled|Segmentation fault)\b/;
 const log = (msg) => console.log(`[repro] ${msg}`);
 
+const GH_TOKEN = process.env.GH_TOKEN || '';
+delete process.env.GH_TOKEN;
+delete process.env.GITHUB_TOKEN;
+
 function run(cmd, args, { env = process.env, cwd = os.tmpdir(), ms = 60000, input = null } = {}) {
   return new Promise((resolve) => {
     const t0 = Date.now();
@@ -189,7 +193,7 @@ async function cliCheck(spec) {
 const SENDKEYS = { Enter: '{ENTER}', Tab: '{TAB}', BTab: '+{TAB}', Escape: '{ESC}', Up: '{UP}', Down: '{DOWN}', Left: '{LEFT}', Right: '{RIGHT}', BSpace: '{BACKSPACE}', DC: '{DELETE}', Home: '{HOME}', End: '{END}', PageUp: '{PGUP}', PageDown: '{PGDN}', Space: ' ', 'M-Enter': '%{ENTER}' };
 for (const c of 'cdlraekuwotpnj') SENDKEYS[`C-${c}`] = `^${c}`;
 const sendKeysText = (t) => String(t).replace(/[+^%~(){}[\]]/g, (m) => `{${m}}`);
-const psq = (t) => String(t).replace(/'/g, "''");
+const psq = (t) => String(t).replace(/['\u2018\u2019\u201A\u201B]/g, (q) => q + q);
 
 const WIN_API = `
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
@@ -317,8 +321,9 @@ $best.Save('${psq(file)}', [System.Drawing.Imaging.ImageFormat]::Png)`, 60000);
   try {
     await capture('start');
     for (const st of (spec.steps || []).slice(0, 12)) {
-      const v = String(st.value ?? '');
+      const v = String(st.value ?? '').replace(/[\x00-\x1f\x7f]/g, '');
       let label = '', keys = null;
+      if (!(await PS(`Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match 'perchai-cli' } | Select-Object -First 1 | ForEach-Object { 'ALIVE' }`, 30000)).out.includes('ALIVE')) { frames.push({ label: 'perch exited; no more keys sent', shot: null, screen: await readConsole(cmdPid) }); break; }
       if (st.type === 'text' && v) { keys = sendKeysText(v.slice(0, 200)); label = `typed "${v.slice(0, 60)}"`; }
       else if (st.type === 'key' && SENDKEYS[v]) { const n = Math.min(10, Math.max(1, Number(st.repeat) || 1)); keys = SENDKEYS[v].repeat(n); label = n > 1 ? `${v} x${n}` : v; }
       else if (st.type === 'resize' && /^\d{2,3}x\d{2}$/.test(v)) {
@@ -565,7 +570,7 @@ export const unboxed = (key, b) => {
   return JSON.parse(zlib.gunzipSync(Buffer.concat([d.update(Buffer.from(b.data, 'base64')), d.final()])).toString('utf8'));
 };
 
-const ghHead = (raw) => ({ authorization: `Bearer ${process.env.GH_TOKEN}`, accept: raw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'user-agent': 'perch-repro-runner', 'cache-control': 'no-cache' });
+const ghHead = (raw) => ({ authorization: `Bearer ${GH_TOKEN}`, accept: raw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'user-agent': 'perch-repro-runner', 'cache-control': 'no-cache' });
 async function mailPut(branch, name, obj) {
   const r = await fetch(`https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}/contents/${name}`, { method: 'PUT', headers: { ...ghHead(false), 'content-type': 'application/json' }, body: JSON.stringify({ message: `session ${name}`, branch, content: Buffer.from(JSON.stringify(obj)).toString('base64') }), signal: AbortSignal.timeout(60000) });
   if (!r.ok) throw new Error(`mailbox write ${r.status}`);
