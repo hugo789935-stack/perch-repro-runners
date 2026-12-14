@@ -655,35 +655,35 @@ for ($j = 0; $j -lt 10 -and -not $box; $j++) {
   if (-not $box) { foreach ($e in $edits) { if ($e.Current.Name -notmatch 'Search|Buscar|Address|Dirección' -and $e.Current.IsKeyboardFocusable) { $box = $e } } }
   if (-not $box) { Start-Sleep -Milliseconds 500 }
 }
-if ($box) {
-  try { $box.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($path) } catch { $box = $null }
-}
-if (-not $box) {
-  # No path box over UI Automation: the dialog opens with the name box focused, so the path is typed into it.
-  Add-Type -AssemblyName System.Windows.Forms
-  Add-Type @"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
 using System; using System.Runtime.InteropServices;
 public static class Fg { [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); }
 "@
-  [Fg]::SetForegroundWindow([IntPtr]$dlg.Current.NativeWindowHandle) | Out-Null
-  Start-Sleep -Milliseconds 400
-  [System.Windows.Forms.SendKeys]::SendWait(($path -replace '([+^%~(){}\\[\\]])', '{$1}'))
-  Start-Sleep -Milliseconds 300
-  [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-  Start-Sleep -Milliseconds 1200
-  if (-not $root.FindFirst($scope::Descendants, $isDlg)) { 'answered'; exit }
-}
+$keys = { param($t) [System.Windows.Forms.SendKeys]::SendWait($t) }
+$front = { [Fg]::SetForegroundWindow([IntPtr]$dlg.Current.NativeWindowHandle) | Out-Null; Start-Sleep -Milliseconds 400 }
+$open = { [bool]$root.FindFirst($scope::Descendants, $isDlg) }
+# The path goes in through the keyboard (a value set over UI Automation alone isn't seen by the dialog), then Enter:
+# a folder path either picks the folder at once or opens it, and then "Select Folder" (id 1) with an empty box picks it.
+& $front
+if ($box) { try { $box.SetFocus(); $box.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('') } catch { } }
+& $keys (($path -replace '([+^%~(){}\\[\\]])', '{$1}'))
+Start-Sleep -Milliseconds 300
+& $keys '{ENTER}'
+Start-Sleep -Milliseconds 1500
 $isOk = New-Object System.Windows.Automation.PropertyCondition($A::AutomationIdProperty, '1')
-for ($k = 0; $k -lt 3; $k++) {
+for ($k = 0; $k -lt 3 -and (& $open); $k++) {
   $d = $root.FindFirst($scope::Descendants, $isDlg)
-  if (-not $d) { break }
+  $b = $null
+  foreach ($e in @($d.FindAll($scope::Descendants, $isEdit))) { if ($e.Current.AutomationId -eq '1152' -or $e.Current.Name -match '^(Folder|File name|Nombre|Carpeta)') { $b = $e; break } }
+  if ($b) { try { $b.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('') } catch { } }
   $ok = $d.FindFirst($scope::Descendants, $isOk)
-  if ($ok) { $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
-  Start-Sleep -Milliseconds 1200
+  if ($ok) { try { $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { & $front; & $keys '{ENTER}' } } else { & $front; & $keys '{ENTER}' }
+  Start-Sleep -Milliseconds 1500
 }
 $left = $root.FindFirst($scope::Descendants, $isDlg)
 if ($left) {
-  $kinds = @(); foreach ($e in $left.FindAll($scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) { if ($kinds.Count -lt 14) { $kinds += ($e.Current.ControlType.ProgrammaticName -replace 'ControlType\\.', '') + ':' + $e.Current.AutomationId + ':' + $e.Current.Name } }
+  $kinds = @(); foreach ($e in $left.FindAll($scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) { $t = $e.Current.ControlType.ProgrammaticName -replace 'ControlType\\.', ''; if ($kinds.Count -lt 16 -and ($t -match '^(Edit|ComboBox)$' -or ($t -eq 'Button' -and $e.Current.AutomationId -match '^(1|2)$'))) { $kinds += $t + ':' + $e.Current.AutomationId + ':' + $e.Current.Name + ':' + $e.Current.IsEnabled } }
   'stuck:' + ($kinds -join '; ')
 } else { 'answered' }
 `;
