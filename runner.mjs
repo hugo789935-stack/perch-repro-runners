@@ -596,6 +596,65 @@ async function elementCenter(cdp, n) {
   return r?.result?.value || null;
 }
 
+/** A small sample project the agent can open as its workspace (the same files as the Linux sandbox's ~/work). */
+function seedWorkspace(dir) {
+  fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+  const files = {
+    'README.md': '# demo-app\n\nA tiny sample project for testing Perch.\n',
+    'package.json': JSON.stringify({ name: 'demo-app', version: '1.0.0', scripts: { start: 'node src/app.js' } }, null, 2) + '\n',
+    'src/app.js': "const greet = (name) => `Hello, ${name}!`;\nconsole.log(greet('Perch'));\nmodule.exports = { greet };\n",
+    'src/utils.js': 'exports.sum = (a, b) => a + b;\n',
+    'notes.txt': 'Things to try: open a file, edit it, go back to the file list.\n'
+  };
+  for (const [f, body] of Object.entries(files)) { try { fs.writeFileSync(path.join(dir, f), body); } catch (e) { /* best effort */ } }
+  return dir;
+}
+
+// Buttons that open the system's file or folder picker, which the agent can't see over DevTools.
+const PICKER_LABEL = /\b(folder|file|upload|attach|workspace|choose|browse|import|open project|add (a )?project)\b/i;
+/**
+ * The Windows file or folder picker the app opened ("Add a project folder"): answered with the sample project (a
+ * folder) or its README (a file) through UI Automation, as the Linux sandbox answers GTK's. Returns a note for the
+ * agent, or '' when no picker opened.
+ */
+async function answerWindowsPicker(workDir, label) {
+  const folder = /\b(folder|workspace|project|directory)\b/i.test(label) || !/\b(file|upload|attach|image)\b/i.test(label);
+  const target = folder ? workDir : path.join(workDir, 'README.md');
+  const script = `
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$A = [System.Windows.Automation.AutomationElement]
+$scope = [System.Windows.Automation.TreeScope]
+$root = $A::RootElement
+$isDlg = New-Object System.Windows.Automation.PropertyCondition($A::ClassNameProperty, '#32770')
+$dlg = $null
+for ($i = 0; $i -lt 12 -and -not $dlg; $i++) {
+  $dlg = $root.FindFirst($scope::Descendants, $isDlg)
+  if (-not $dlg) { Start-Sleep -Milliseconds 500 }
+}
+if (-not $dlg) { 'none'; exit }
+$isEdit = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
+$box = $null
+foreach ($e in $dlg.FindAll($scope::Descendants, $isEdit)) { if ($e.Current.AutomationId -eq '1152' -or $e.Current.Name -match 'Folder|File name|Nombre|Carpeta') { $box = $e; break } }
+if (-not $box) { 'nobox'; exit }
+$box.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('${target.replace(/'/g, "''")}')
+$isOk = New-Object System.Windows.Automation.PropertyCondition($A::AutomationIdProperty, '1')
+for ($k = 0; $k -lt 3; $k++) {
+  $d = $root.FindFirst($scope::Descendants, $isDlg)
+  if (-not $d) { break }
+  $ok = $d.FindFirst($scope::Descendants, $isOk)
+  if ($ok) { $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
+  Start-Sleep -Milliseconds 1200
+}
+if ($root.FindFirst($scope::Descendants, $isDlg)) { 'stuck' } else { 'answered' }
+`;
+  const r = await PS(script, 45000);
+  const said = String(r.stdout || r.out || '').trim().split(/\s+/).pop();
+  if (said === 'none') return '';
+  if (said === 'answered') return folder ? `the system folder picker opened; the test computer chose its sample project folder ${workDir}` : `the system file picker opened; the test computer chose ${target}`;
+  await PS("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{ESC}')", 15000);
+  return 'a system picker opened and could not be answered; it was closed';
+}
+
 export const boxed = (key, obj) => {
   const iv = crypto.randomBytes(12);
   const c = crypto.createCipheriv('aes-256-gcm', key, iv);
@@ -636,6 +695,7 @@ async function appSession(spec, id) {
     if (!exe || !fs.existsSync(exe)) throw new Error('the app was not installed');
     const port = 9333;
     const home = freshHome();
+    const workDir = seedWorkspace(path.join(home, 'work'));
     log('launching the app with remote debugging');
     child = spawn(exe, [`--remote-debugging-port=${port}`], { env: { ...(IS_WIN ? process.env : homeEnv(home)) }, cwd: home, stdio: 'ignore' });
     let page = null;
@@ -710,7 +770,16 @@ async function appSession(spec, id) {
           cmd.cookies = null;
         } else if ((cmd.action === 'click' || cmd.action === 'type') && cmd.target && clickRefused(labelOf(cmd.target), signedIn)) note = clickRefused(labelOf(cmd.target), signedIn);
         else if (cmd.action === 'key' && /enter|space/i.test(String(cmd.key || 'Enter')) && clickRefused(await focusedLabel(), signedIn)) note = clickRefused(await focusedLabel(), signedIn);
-        else if (cmd.action === 'click') { const c = await elementCenter(cdp, cmd.target); if (!c) note = `no element ${cmd.target}`; else await clickAt(cdp, c.x, c.y); }
+        else if (cmd.action === 'click') {
+          const c = await elementCenter(cdp, cmd.target);
+          if (!c) note = `no element ${cmd.target}`;
+          else {
+            await clickAt(cdp, c.x, c.y);
+            // A button that opens the system's picker: answered with the sample project on Windows (macOS can't be).
+            const label = labelOf(cmd.target);
+            if (PICKER_LABEL.test(label)) note = IS_WIN ? await answerWindowsPicker(workDir, label) : 'it may have opened a system window the test can\'t use on macOS';
+          }
+        }
         else if (cmd.action === 'type') {
           if (cmd.target) { const c = await elementCenter(cdp, cmd.target); if (c) await clickAt(cdp, c.x, c.y); else note = `no element ${cmd.target}`; }
           if (!note) await cdp.send('Input.insertText', { text: String(cmd.text || '').slice(0, 500) });
