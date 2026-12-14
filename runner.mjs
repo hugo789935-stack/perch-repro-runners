@@ -39,13 +39,15 @@ function run(cmd, args, { env = process.env, cwd = os.tmpdir(), ms = 60000, inpu
     const t0 = Date.now();
     let out = '';
     let killed = false;
-    const child = spawn(cmd, args, { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    // A file Windows still holds (Defender scanning a fresh download) fails to start with EBUSY, sometimes thrown at once.
+    let child;
+    try { child = spawn(cmd, args, { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { resolve({ code: 1, killed: false, ms: Date.now() - t0, out: String(e.message), stdout: '', spawnError: e.code || 'spawn' }); return; }
     let stdout = '';
     const add = (d) => { if (out.length < 200000) out += d; };
     const addOut = (d) => { if (stdout.length < 200000) stdout += d; add(d); };
     child.stdout.on('data', addOut);
     child.stderr.on('data', add);
-    child.on('error', (e) => { out += e.message; });
+    child.on('error', (e) => { out += e.message; if (!child.pid) { clearTimeout(timer); resolve({ code: 1, killed: false, ms: Date.now() - t0, out, stdout, spawnError: e.code || 'spawn' }); } });
     const timer = setTimeout(() => { killed = true; try { child.kill('SIGKILL'); } catch (e) { /* gone */ } }, ms);
     child.on('close', (code) => { clearTimeout(timer); resolve({ code: typeof code === 'number' ? code : 1, killed, ms: Date.now() - t0, out, stdout }); });
     child.stdin.on('error', () => {});
@@ -421,14 +423,19 @@ async function installApp(work, res) {
     const file = path.join(work, IS_WIN ? 'setup.exe' : 'app.dmg');
     res.size = await download(DOWNLOADS[plat], file);
     if (IS_WIN) {
-      log('installing silently');
-      const inst = await run(file, ['/S'], { ms: 300000 });
-      res.install = { code: inst.code, ms: inst.ms };
-      // A one-click installer may open the app when it finishes: close it so the launch below is ours.
-      await sleep(3000);
-      await PS("Get-Process | Where-Object { $_.ProcessName -match 'Perch' } | Stop-Process -Force -ErrorAction SilentlyContinue");
       const roots = [path.join(process.env.LOCALAPPDATA || '', 'Programs'), process.env.ProgramFiles || 'C:\\Program Files'];
-      for (const r of roots) { exe = findFile(r, 'Perch Terminal.exe', 2) || findFile(r, 'perch-terminal.exe', 2); if (exe) break; }
+      // A fresh download is often still held by Defender: the installer then fails to start (EBUSY) or quits at once
+      // without installing (2 runs in 4 on 12-14). Up to three tries, a few seconds apart.
+      for (let attempt = 1; attempt <= 3 && !exe; attempt++) {
+        await sleep(attempt === 1 ? 3000 : 8000);
+        log(`installing silently${attempt > 1 ? ` (try ${attempt})` : ''}`);
+        const inst = await run(file, ['/S'], { ms: 300000 });
+        res.install = { code: inst.code, ms: inst.ms, tries: attempt, ...(inst.spawnError ? { spawnError: inst.spawnError } : {}) };
+        // A one-click installer may open the app when it finishes: close it so the launch below is ours.
+        await sleep(3000);
+        await PS("Get-Process | Where-Object { $_.ProcessName -match 'Perch' } | Stop-Process -Force -ErrorAction SilentlyContinue");
+        for (const r of roots) { exe = findFile(r, 'Perch Terminal.exe', 2) || findFile(r, 'perch-terminal.exe', 2); if (exe) break; }
+      }
       if (exe) res.version = clip((await PS(`(Get-Item '${exe.replace(/'/g, "''")}').VersionInfo.ProductVersion`)).out, 30).replace(/^(\d+\.\d+\.\d+)\.0$/, '$1');
     } else {
       mount = path.join(work, 'mnt');
