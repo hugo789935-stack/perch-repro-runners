@@ -617,6 +617,15 @@ function seedWorkspace(dir) {
   return dir;
 }
 
+/** Adds `dir` as a project the way Perch Terminal's folder picker does (perchDesktop.approveFolderAccess), then reloads. */
+async function approveProject(cdp, dir) {
+  const r = await cdp.send('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(async () => { try { const api = window.perchDesktop; if (!api || !api.approveFolderAccess) return 'no bridge'; const r = await api.approveFolderAccess({ path: ${JSON.stringify(dir)} }); return r && r.ok ? 'ok' : 'refused: ' + String(r && (r.errorCode || r.error) || ''); } catch (e) { return 'error: ' + e.message; } })()` }).catch(e => ({ result: { value: `error: ${e.message}` } }));
+  const said = String(r?.result?.value || '');
+  log(`sample project: ${clip(said, 80)}`);
+  if (said === 'ok') { await cdp.send('Page.reload', {}).catch(() => {}); await sleep(3000); }
+  return said;
+}
+
 // Buttons that open the system's file or folder picker, which the agent can't see over DevTools.
 const PICKER_LABEL = /\b(folder|file|upload|attach|workspace|choose|browse|import|open project|add (a )?project)\b/i;
 /**
@@ -747,7 +756,9 @@ async function appSession(spec, id) {
     if (!exe || !fs.existsSync(exe)) throw new Error('the app was not installed');
     const port = 9333;
     const home = freshHome();
-    const workDir = seedWorkspace(path.join(home, 'work'));
+    // In the user's own folder: Perch Terminal refuses to add a folder under AppData (the temp folder) or /private,
+    // which is why the picked temp folder never became a project.
+    const workDir = seedWorkspace(path.join(os.homedir(), 'perch-demo'));
     log('launching the app with remote debugging');
     child = spawn(exe, [`--remote-debugging-port=${port}`], { env: { ...(IS_WIN ? process.env : homeEnv(home)) }, cwd: home, stdio: 'ignore' });
     let page = null;
@@ -765,6 +776,9 @@ async function appSession(spec, id) {
       else if (m.method === 'Network.responseReceived' && p.response?.status >= 400 && /XHR|Fetch|Document/.test(p.type)) failed.push(`${p.response.status} ${clip(p.response.url, 120)}`);
     });
     await sleep(4000);
+    // The sample project, already added as a project through the app's own bridge (what its folder picker calls), so a
+    // task can run in it without the system picker. The picker is still answered when the agent clicks it.
+    await approveProject(cdp, workDir);
     let lastEls = [];
     let signedIn = false;
     const observe = async (n, note = '') => {
