@@ -649,7 +649,7 @@ $isEdit = New-Object System.Windows.Automation.PropertyCondition($A::ControlType
 $path = '${target.replace(/'/g, "''")}'
 # The dialog builds its controls after it shows: the path box gets a few seconds to appear.
 $box = $null
-for ($j = 0; $j -lt 10 -and -not $box; $j++) {
+for ($j = 0; $j -lt 24 -and -not $box; $j++) {
   $edits = @($dlg.FindAll($scope::Descendants, $isEdit))
   foreach ($e in $edits) { if ($e.Current.AutomationId -eq '1152' -or $e.Current.Name -match '^(Folder|File name|Nombre|Carpeta)') { $box = $e; break } }
   if (-not $box) { foreach ($e in $edits) { if ($e.Current.Name -notmatch 'Search|Buscar|Address|Dirección' -and $e.Current.IsKeyboardFocusable) { $box = $e } } }
@@ -666,9 +666,18 @@ $open = { [bool]$root.FindFirst($scope::Descendants, $isDlg) }
 # The path goes in through the keyboard (a value set over UI Automation alone isn't seen by the dialog), then Enter:
 # a folder path either picks the folder at once or opens it, and then "Select Folder" (id 1) with an empty box picks it.
 & $front
-if ($box) { try { $box.SetFocus(); $box.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('') } catch { } }
+# The first picker on a fresh machine is slow to take input: the path is typed only once the box has the focus, and
+# checked before Enter (typed too early, Enter accepted the default folder, Downloads).
+if ($box) {
+  for ($f = 0; $f -lt 10; $f++) { try { $box.SetFocus() } catch { }; Start-Sleep -Milliseconds 300; if ($box.Current.HasKeyboardFocus) { break } }
+  try { $box.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('') } catch { }
+}
 & $keys (($path -replace '([+^%~(){}\\[\\]])', '{$1}'))
-Start-Sleep -Milliseconds 300
+Start-Sleep -Milliseconds 400
+if ($box) {
+  $typed = ''; try { $typed = $box.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { }
+  if ($typed -ne $path) { try { $box.SetFocus(); $box.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($path) } catch { }; Start-Sleep -Milliseconds 300 }
+}
 & $keys '{ENTER}'
 Start-Sleep -Milliseconds 1500
 $isOk = New-Object System.Windows.Automation.PropertyCondition($A::AutomationIdProperty, '1')
