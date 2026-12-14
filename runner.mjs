@@ -420,17 +420,25 @@ async function installApp(work, res) {
   let exe = null, mount = null;
   {
     log(`downloading the ${plat} build`);
-    const file = path.join(work, IS_WIN ? 'setup.exe' : 'app.dmg');
+    let file = path.join(work, IS_WIN ? 'setup.exe' : 'app.dmg');
     res.size = await download(DOWNLOADS[plat], file);
+    log(`downloaded ${Math.round(res.size / 1048576)} MB`);
     if (IS_WIN) {
       const roots = [path.join(process.env.LOCALAPPDATA || '', 'Programs'), process.env.ProgramFiles || 'C:\\Program Files'];
       // A fresh download is often still held by Defender: the installer then fails to start (EBUSY) or quits at once
-      // without installing (2 runs in 4 on 12-14). Up to three tries, a few seconds apart.
+      // without installing (2 runs in 4 on 12-14). Up to three tries, a few seconds apart; a try that quit with an error
+      // gets a fresh download first.
       for (let attempt = 1; attempt <= 3 && !exe; attempt++) {
         await sleep(attempt === 1 ? 3000 : 8000);
+        if (attempt > 1 && res.install && (res.install.code !== 0 || res.install.spawnError)) {
+          file = path.join(work, `setup-${attempt}.exe`);
+          res.size = await download(DOWNLOADS[plat], file).catch(() => 0);
+          log(`downloaded again: ${Math.round(res.size / 1048576)} MB`);
+        }
         log(`installing silently${attempt > 1 ? ` (try ${attempt})` : ''}`);
         const inst = await run(file, ['/S'], { ms: 300000 });
         res.install = { code: inst.code, ms: inst.ms, tries: attempt, ...(inst.spawnError ? { spawnError: inst.spawnError } : {}) };
+        log(`installer exit ${inst.code}${inst.spawnError ? ` (${inst.spawnError})` : ''} after ${Math.round(inst.ms / 1000)} s`);
         // A one-click installer may open the app when it finishes: close it so the launch below is ours.
         await sleep(3000);
         await PS("Get-Process | Where-Object { $_.ProcessName -match 'Perch' } | Stop-Process -Force -ErrorAction SilentlyContinue");
@@ -753,7 +761,7 @@ async function appSession(spec, id) {
   const errors = [], failed = [];
   try {
     ({ exe, mount } = await installApp(work, res));
-    if (!exe || !fs.existsSync(exe)) throw new Error('the app was not installed');
+    if (!exe || !fs.existsSync(exe)) throw new Error(`the app was not installed${res.install ? ` (installer exit ${res.install.code}${res.install.spawnError ? `, ${res.install.spawnError}` : ''}, ${res.install.tries || 1} tries)` : ''}`);
     const port = 9333;
     const home = freshHome();
     // In the user's own folder: Perch Terminal refuses to add a folder under AppData (the temp folder) or /private,
