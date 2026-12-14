@@ -499,6 +499,23 @@ async function desktopCheck(spec, outDir) {
 // AES-256-GCM with that key, so commands that don't come from the bot are rejected.
 
 const APP_BLOCKED = /billing|checkout|payment|stripe|paypal|alipay|subscribe|upgrade|pricing|\bpass=|delete.?account|logout|sign.?out/i;
+// Signed in with the test account (the bot's "signin" command): what the Linux runner refuses, refused here too.
+const APP_RISKY_CLICK = /\b(share|sharing|export|download (all|my|your) (data|chats)|api.?keys?|tokens?|delete|remove|billing|upgrade|subscribe|pricing|pay|purchase|buy|log ?out|sign ?out|invite|publish|make public|transfer|password|security|account)\b/i;
+const APP_PURCHASE_CLICK = /\b(get (pro|ultra|max|plus|starter|team|enterprise)|start free|upgrade|subscribe|buy|purchase|pay|checkout|contact sales)\b/i;
+// Only the Perch sign-in cookie (Supabase's sb-<project>-auth-token, maybe in chunks) on the Perch app's own hosts.
+const SIGNIN_COOKIE = /^sb-[a-z0-9]+-auth-token(\.\d+)?$/;
+const SIGNIN_HOST = /^(app|chat)\.perchai\.app$/;
+export function clickRefused(label, signedIn) {
+  if (!label) return '';
+  if (APP_PURCHASE_CLICK.test(label)) return `blocked: tests never use "${clip(label, 60)}"`;
+  if (signedIn && APP_RISKY_CLICK.test(label)) return `blocked: signed-in tests never use "${clip(label, 60)}"`;
+  return '';
+}
+/** The cookies a "signin" command may set: the sign-in cookie on the Perch hosts, nothing else (at most 20). */
+export function signinCookies(list) {
+  return (Array.isArray(list) ? list : []).filter(c => c && typeof c.name === 'string' && typeof c.value === 'string' && SIGNIN_COOKIE.test(c.name) && SIGNIN_HOST.test(String(c.domain || '')) && c.value.length < 8000)
+    .slice(0, 20).map(c => ({ name: c.name, value: c.value, domain: c.domain, path: '/', secure: true, httpOnly: false, sameSite: 'Lax', expires: Number(c.expires) || undefined }));
+}
 const SNAPSHOT_JS = `(() => {
   const vis = (el) => { const r = el.getBoundingClientRect(); const st = getComputedStyle(el); return r.width > 2 && r.height > 2 && st.visibility !== 'hidden' && st.display !== 'none' && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth; };
   const sel = 'button, a[href], input:not([type=hidden]), textarea, select, [role=button], [role=link], [role=menuitem], [role=option], [role=tab], [role=checkbox], [role=switch], [role=combobox], [role=textbox], [contenteditable=true], [contenteditable=""]';
@@ -636,6 +653,8 @@ async function appSession(spec, id) {
       else if (m.method === 'Network.responseReceived' && p.response?.status >= 400 && /XHR|Fetch|Document/.test(p.type)) failed.push(`${p.response.status} ${clip(p.response.url, 120)}`);
     });
     await sleep(4000);
+    let lastEls = [];
+    let signedIn = false;
     const observe = async (n, note = '') => {
       const v = await cdp.send('Runtime.evaluate', { expression: SNAPSHOT_JS, returnByValue: true }).catch(() => null);
       let snap = {};
@@ -645,7 +664,14 @@ async function appSession(spec, id) {
         note = `blocked: tests never open ${clip(snap.url, 80)}; went back`;
       }
       const shot = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 70 }).catch(() => null);
-      return { n, title: clip(snap.title, 100), url: clip(snap.url, 200), overlay: snap.overlay || '', text: snap.text || '', elements: (snap.elements || []).slice(0, 80), errors: errors.splice(0).slice(0, 5), failed: failed.splice(0).slice(0, 5), note, shot: shot?.data && n <= 40 ? { name: `app-${n}.jpg`, b64: shot.data } : null };
+      lastEls = (snap.elements || []).slice(0, 80);
+      return { n, title: clip(snap.title, 100), url: clip(snap.url, 200), overlay: snap.overlay || '', text: snap.text || '', elements: lastEls, errors: errors.splice(0).slice(0, 5), failed: failed.splice(0).slice(0, 5), note, shot: shot?.data && n <= 40 ? { name: `app-${n}.jpg`, b64: shot.data } : null };
+    };
+    // "12. button: Share chat" → "Share chat": the label the bot's agent saw for that number.
+    const labelOf = (target) => (lastEls.find(r => r.startsWith(`${Number(target)}. `)) || '').replace(/^\d+\.\s*[^:]+:\s*/, '').replace(/\s+=\s+(".*"|\(empty\))$/, '').replace(/\s+\[[^\]]*\]$/, '');
+    const focusedLabel = async () => {
+      const v = await cdp.send('Runtime.evaluate', { returnByValue: true, expression: '(() => { const el = document.activeElement; return el ? String(el.getAttribute("aria-label") || el.innerText || el.value || "").slice(0, 80) : ""; })()' }).catch(() => null);
+      return String(v?.result?.value || '');
     };
     const key = crypto.randomBytes(32);
     const pem = fs.readFileSync(path.join(HERE, 'bot-public.pem'), 'utf8');
@@ -669,7 +695,22 @@ async function appSession(spec, id) {
       steps += 1;
       let note = '';
       try {
-        if (cmd.action === 'click') { const c = await elementCenter(cdp, cmd.target); if (!c) note = `no element ${cmd.target}`; else await clickAt(cdp, c.x, c.y); }
+        // The test account's sign-in, from the bot only (sealed with this session's key): the Perch sign-in cookie,
+        // set and the app reloaded. Never logged, and gone with this machine.
+        if (cmd.action === 'signin') {
+          const list = signinCookies(cmd.cookies);
+          if (!list.length) note = 'no usable sign-in was sent';
+          else {
+            await cdp.send('Network.setCookies', { cookies: list });
+            await cdp.send('Page.reload', {});
+            await sleep(5000);
+            signedIn = true;
+            note = 'signed in with the test account';
+          }
+          cmd.cookies = null;
+        } else if ((cmd.action === 'click' || cmd.action === 'type') && cmd.target && clickRefused(labelOf(cmd.target), signedIn)) note = clickRefused(labelOf(cmd.target), signedIn);
+        else if (cmd.action === 'key' && /enter|space/i.test(String(cmd.key || 'Enter')) && clickRefused(await focusedLabel(), signedIn)) note = clickRefused(await focusedLabel(), signedIn);
+        else if (cmd.action === 'click') { const c = await elementCenter(cdp, cmd.target); if (!c) note = `no element ${cmd.target}`; else await clickAt(cdp, c.x, c.y); }
         else if (cmd.action === 'type') {
           if (cmd.target) { const c = await elementCenter(cdp, cmd.target); if (c) await clickAt(cdp, c.x, c.y); else note = `no element ${cmd.target}`; }
           if (!note) await cdp.send('Input.insertText', { text: String(cmd.text || '').slice(0, 500) });
