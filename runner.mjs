@@ -627,11 +627,15 @@ $scope = [System.Windows.Automation.TreeScope]
 $root = $A::RootElement
 $isDlg = New-Object System.Windows.Automation.PropertyCondition($A::ClassNameProperty, '#32770')
 $dlg = $null
-for ($i = 0; $i -lt 12 -and -not $dlg; $i++) {
+for ($i = 0; $i -lt 24 -and -not $dlg; $i++) {
   $dlg = $root.FindFirst($scope::Descendants, $isDlg)
   if (-not $dlg) { Start-Sleep -Milliseconds 500 }
 }
-if (-not $dlg) { 'none'; exit }
+if (-not $dlg) {
+  $names = @(); foreach ($w in $root.FindAll($scope::Children, [System.Windows.Automation.Condition]::TrueCondition)) { $names += ($w.Current.Name + ' [' + $w.Current.ClassName + ']') }
+  'none:' + (($names | Select-Object -First 6) -join '; ')
+  exit
+}
 $isEdit = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
 $box = $null
 foreach ($e in $dlg.FindAll($scope::Descendants, $isEdit)) { if ($e.Current.AutomationId -eq '1152' -or $e.Current.Name -match 'Folder|File name|Nombre|Carpeta') { $box = $e; break } }
@@ -647,10 +651,13 @@ for ($k = 0; $k -lt 3; $k++) {
 }
 if ($root.FindFirst($scope::Descendants, $isDlg)) { 'stuck' } else { 'answered' }
 `;
-  const r = await PS(script, 45000);
-  const said = String(r.stdout || r.out || '').trim().split(/\s+/).pop();
-  if (said === 'none') return '';
+  const r = await PS(script, 60000);
+  const outText = String(r.stdout || r.out || '').trim();
+  const said = outText.split(/\r?\n/).pop().trim();
+  // No picker within 12 s: said, with the windows that were open (an in-app menu, say), so the agent tries something else.
+  if (said.startsWith('none')) return `no system picker opened (open windows: ${clip(said.slice(5), 160) || 'none'})`;
   if (said === 'answered') return folder ? `the system folder picker opened; the test computer chose its sample project folder ${workDir}` : `the system file picker opened; the test computer chose ${target}`;
+  if (said === 'nobox') { await PS("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{ESC}')", 15000); return 'a system picker opened but had no path box the test could fill; it was closed'; }
   await PS("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{ESC}')", 15000);
   return 'a system picker opened and could not be answered; it was closed';
 }
