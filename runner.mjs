@@ -625,6 +625,8 @@ const PICKER_LABEL = /\b(folder|file|upload|attach|workspace|choose|browse|impor
  * agent, or '' when no picker opened.
  */
 async function answerWindowsPicker(workDir, label) {
+  // The long form of the path (the runner's temp folder is C:\Users\RUNNER~1\…: a "~" would be a key to SendKeys).
+  try { workDir = fs.realpathSync.native(workDir); } catch (e) { /* keep it */ }
   const folder = /\b(folder|workspace|project|directory)\b/i.test(label) || !/\b(file|upload|attach|image)\b/i.test(label);
   const target = folder ? workDir : path.join(workDir, 'README.md');
   const script = `
@@ -644,10 +646,33 @@ if (-not $dlg) {
   exit
 }
 $isEdit = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
+$path = '${target.replace(/'/g, "''")}'
+# The dialog builds its controls after it shows: the path box gets a few seconds to appear.
 $box = $null
-foreach ($e in $dlg.FindAll($scope::Descendants, $isEdit)) { if ($e.Current.AutomationId -eq '1152' -or $e.Current.Name -match 'Folder|File name|Nombre|Carpeta') { $box = $e; break } }
-if (-not $box) { 'nobox'; exit }
-$box.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('${target.replace(/'/g, "''")}')
+for ($j = 0; $j -lt 10 -and -not $box; $j++) {
+  $edits = @($dlg.FindAll($scope::Descendants, $isEdit))
+  foreach ($e in $edits) { if ($e.Current.AutomationId -eq '1152' -or $e.Current.Name -match '^(Folder|File name|Nombre|Carpeta)') { $box = $e; break } }
+  if (-not $box) { foreach ($e in $edits) { if ($e.Current.Name -notmatch 'Search|Buscar|Address|Dirección' -and $e.Current.IsKeyboardFocusable) { $box = $e } } }
+  if (-not $box) { Start-Sleep -Milliseconds 500 }
+}
+if ($box) {
+  try { $box.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($path) } catch { $box = $null }
+}
+if (-not $box) {
+  # No path box over UI Automation: the dialog opens with the name box focused, so the path is typed into it.
+  Add-Type -AssemblyName System.Windows.Forms
+  Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class Fg { [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); }
+"@
+  [Fg]::SetForegroundWindow([IntPtr]$dlg.Current.NativeWindowHandle) | Out-Null
+  Start-Sleep -Milliseconds 400
+  [System.Windows.Forms.SendKeys]::SendWait(($path -replace '([+^%~(){}\\[\\]])', '{$1}'))
+  Start-Sleep -Milliseconds 300
+  [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+  Start-Sleep -Milliseconds 1200
+  if (-not $root.FindFirst($scope::Descendants, $isDlg)) { 'answered'; exit }
+}
 $isOk = New-Object System.Windows.Automation.PropertyCondition($A::AutomationIdProperty, '1')
 for ($k = 0; $k -lt 3; $k++) {
   $d = $root.FindFirst($scope::Descendants, $isDlg)
@@ -656,7 +681,11 @@ for ($k = 0; $k -lt 3; $k++) {
   if ($ok) { $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
   Start-Sleep -Milliseconds 1200
 }
-if ($root.FindFirst($scope::Descendants, $isDlg)) { 'stuck' } else { 'answered' }
+$left = $root.FindFirst($scope::Descendants, $isDlg)
+if ($left) {
+  $kinds = @(); foreach ($e in $left.FindAll($scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) { if ($kinds.Count -lt 14) { $kinds += ($e.Current.ControlType.ProgrammaticName -replace 'ControlType\\.', '') + ':' + $e.Current.AutomationId + ':' + $e.Current.Name } }
+  'stuck:' + ($kinds -join '; ')
+} else { 'answered' }
 `;
   const r = await PS(script, 60000);
   const outText = String(r.stdout || r.out || '').trim();
@@ -664,7 +693,7 @@ if ($root.FindFirst($scope::Descendants, $isDlg)) { 'stuck' } else { 'answered' 
   // No picker within 12 s: said, with the windows that were open (an in-app menu, say), so the agent tries something else.
   if (said.startsWith('none')) return `no system picker opened (open windows: ${clip(said.slice(5), 160) || 'none'})`;
   if (said === 'answered') return folder ? `the system folder picker opened; the test computer chose its sample project folder ${workDir}` : `the system file picker opened; the test computer chose ${target}`;
-  if (said === 'nobox') { await PS("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{ESC}')", 15000); return 'a system picker opened but had no path box the test could fill; it was closed'; }
+  if (said.startsWith('stuck')) log(`picker not answered: ${clip(said.slice(6), 300)}`);
   await PS("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{ESC}')", 15000);
   return 'a system picker opened and could not be answered; it was closed';
 }
